@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ESP32 Auto-Detect Web Flasher (.bin)</title>
+  <title>ESP32 WebUSB Flasher (.bin)</title>
   <style>
     * { box-sizing: border-box; }
     body {
@@ -80,23 +80,21 @@
 </head>
 <body>
   <div class="wrap">
-    <h1>⚡ Nạp File .BIN ESP32 (Tự Động Nhận Cổng)</h1>
+    <h1>⚡ Nạp File .BIN ESP32 qua WebUSB (CP2102)</h1>
 
-    <!-- TRẠNG THÁI & TỰ ĐỘNG NHẬN CỔNG -->
     <div class="card">
       <div class="status-row">
         <div>
           <div style="font-size: 0.9rem; color: #94a3b8;">Trạng thái thiết bị:</div>
-          <div id="portLabel" style="font-weight: 600; margin-top: 2px;">Đang kiểm tra cổng...</div>
+          <div id="portLabel" style="font-weight: 600; margin-top: 2px;">Đang kiểm tra WebUSB...</div>
         </div>
         <span id="statusBadge" class="badge wait">Chưa kết nối</span>
       </div>
       <div style="margin-top: 12px;">
-        <button id="btnPickPort" class="btn-pick">🔌 Cấp Quyền / Chọn Cổng USB</button>
+        <button id="btnPickPort" class="btn-pick">🔌 Chọn Thiết Bị WebUSB (CP2102)</button>
       </div>
     </div>
 
-    <!-- CHỌN FILE .BIN & NẠP -->
     <div class="card">
       <label for="binInput">Chọn file firmware (.bin)</label>
       <input id="binInput" type="file" accept=".bin,application/octet-stream" />
@@ -109,7 +107,7 @@
         <div>
           <label for="baudSelect">Tốc độ Baudrate</label>
           <select id="baudSelect">
-            <option value="115200" selected>115200 (Ổn định / Android)</option>
+            <option value="115200" selected>115200 (Ổn định)</option>
             <option value="460800">460800 (Nhanh)</option>
             <option value="921600">921600 (Rất nhanh)</option>
           </select>
@@ -119,23 +117,162 @@
       <button id="btnFlash" class="btn-flash" disabled>🚀 Nạp File .BIN Ngay</button>
     </div>
 
-    <!-- LOG -->
     <div class="card">
-      <label>Nhật ký kết nối & nạp:</label>
+      <label>Nhật ký hoạt động:</label>
       <div id="log"></div>
     </div>
   </div>
 
-  <!-- WebUSB Polyfill giúp các thiết bị USB Serial như CP2102 tương thích tốt hơn trên Android WebUSB -->
-  <script src="https://unpkg.com/web-serial-polyfill@1.0.15/dist/polyfill.min.js"></script>
-
   <script type="module">
     import { ESPLoader, Transport } from "https://unpkg.com/esptool-js@0.4.3/bundle.js";
 
-    // Ưu tiên Web Serial native nếu có, nếu không có thì dùng WebUSB serial polyfill
-    const serialAPI = ("serial" in navigator)
-      ? navigator.serial
-      : (navigator.usb && window.serial ? window.serial : null);
+    // Bộ điều khiển CP210x qua WebUSB (Silicon Labs CP2102 thường có vendorId = 0x10c4 = 4292)
+    const CP210X_FILTERS = [
+      { vendorId: 0x10c4 }, // Silicon Labs CP210x
+      { vendorId: 0x1a86 }, // QinHeng CH340/CH341 dự phòng
+      { vendorId: 0x303a }, // Espressif USB JTAG/Serial dự phòng
+      {}
+    ];
+
+    class CP210xWebUSBPort {
+      constructor(usbDevice) {
+        this.device = usbDevice;
+        this.inEndpoint = null;
+        this.outEndpoint = null;
+        this.interfaceNumber = 0;
+        this.readable = null;
+        this.writable = null;
+        this._reading = false;
+        this._readLoopPromise = null;
+        this._writerController = null;
+      }
+
+      async open(baudRate = 115200) {
+        if (!this.device.opened) {
+          await this.device.open();
+        }
+        if (this.device.configuration === null) {
+          await this.device.selectConfiguration(1);
+        }
+
+        const iface = this.device.configuration.interfaces[0];
+        this.interfaceNumber = iface.interfaceNumber;
+        if (!iface.claimed) {
+          await this.device.claimInterface(this.interfaceNumber);
+        }
+
+        const alt = iface.alternate;
+        for (const ep of alt.endpoints) {
+          if (ep.direction === "in" && !this.inEndpoint) this.inEndpoint = ep.endpointNumber;
+          if (ep.direction === "out" && !this.outEndpoint) this.outEndpoint = ep.endpointNumber;
+        }
+        if (this.inEndpoint === null || this.outEndpoint === null) {
+          throw new Error("Không tìm thấy endpoint IN/OUT trên thiết bị WebUSB.");
+        }
+
+        // Khởi tạo giao thức CP210x qua USB control transfer
+        // IFC_ENABLE (0x00): wValue = 1 bật UART
+        await this.device.controlTransferOut({
+          requestType: "vendor",
+          recipient: "interface",
+          request: 0x00,
+          value: 0x0001,
+          index: this.interfaceNumber
+        });
+
+        await this.setBaudRate(baudRate);
+
+        // Bật flow control cơ bản (SET_FLOW 0x13)
+        const flowBuf = new Uint8Array([0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        await this.device.controlTransferOut({
+          requestType: "vendor",
+          recipient: "interface",
+          request: 0x13,
+          value: 0x0000,
+          index: this.interfaceNumber
+        }, flowBuf);
+
+        this._setupStreams();
+      }
+
+      async setBaudRate(baudRate) {
+        // SET_BAUDRATE (0x1E): gửi giá trị baudRate dạng uint32 little-endian
+        const buf = new ArrayBuffer(4);
+        new DataView(buf).setUint32(0, baudRate, true);
+        await this.device.controlTransferOut({
+          requestType: "vendor",
+          recipient: "interface",
+          request: 0x1e,
+          value: 0x0000,
+          index: this.interfaceNumber
+        }, buf);
+      }
+
+      async setSignals({ dataTerminalReady, requestToSend }) {
+        // SET_MHS (0x07): wValue = (dtr ? 1 : 0) | ((rts ? 1 : 0) << 1) | (mask << 8)
+        let value = 0;
+        if (dataTerminalReady !== undefined) {
+          value |= (1 << 8) | (dataTerminalReady ? 1 : 0);
+        }
+        if (requestToSend !== undefined) {
+          value |= (2 << 8) | (requestToSend ? 2 : 0);
+        }
+        await this.device.controlTransferOut({
+          requestType: "vendor",
+          recipient: "interface",
+          request: 0x07,
+          value,
+          index: this.interfaceNumber
+        });
+      }
+
+      _setupStreams() {
+        const self = this;
+        this._reading = true;
+
+        this.readable = new ReadableStream({
+          start(controller) {
+            self._readLoopPromise = (async () => {
+              try {
+                while (self._reading && self.device.opened) {
+                  const res = await self.device.transferIn(self.inEndpoint, 64);
+                  if (res.status === "ok" && res.data && res.data.byteLength > 0) {
+                    controller.enqueue(new Uint8Array(res.data.buffer, res.data.byteOffset, res.data.byteLength));
+                  }
+                }
+              } catch (e) {
+                if (self._reading) {
+                  try { controller.error(e); } catch (_) {}
+                }
+              } finally {
+                try { controller.close(); } catch (_) {}
+              }
+            })();
+          },
+          cancel() {
+            self._reading = false;
+          }
+        });
+
+        this.writable = new WritableStream({
+          async write(chunk) {
+            if (!self.device.opened) return;
+            const data = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
+            await self.device.transferOut(self.outEndpoint, data);
+          }
+        });
+      }
+
+      async close() {
+        this._reading = false;
+        try {
+          if (this.device.opened) {
+            await this.device.releaseInterface(this.interfaceNumber);
+            await this.device.close();
+          }
+        } catch (_) {}
+      }
+    }
 
     let currentPort = null;
     let transport = null;
@@ -158,7 +295,7 @@
     }
 
     function setConnectedUI(connected, text) {
-      statusBadge.textContent = connected ? "Đã nhận cổng" : "Chưa kết nối";
+      statusBadge.textContent = connected ? "Đã nhận CP2102" : "Chưa kết nối";
       statusBadge.className = connected ? "badge ok" : "badge wait";
       portLabel.textContent = text;
       btnFlash.disabled = !connected;
@@ -170,95 +307,94 @@
       write(data) { logEl.textContent += data; }
     };
 
-    // Hàm kết nối và nhận diện chip ESP32 từ một cổng đã có quyền
-    async function connectToPort(port, reason = "tự động") {
-      if (!port || isConnecting) return;
+    async function connectWebUSBDevice(usbDevice, reason = "tự động") {
+      if (!usbDevice || isConnecting) return;
       isConnecting = true;
       try {
-        setConnectedUI(false, `Đang nhận diện thiết bị (${reason})...`);
-        log(`🔌 Đang kết nối cổng (${reason})...`);
+        const devName = usbDevice.productName || `USB Device (VID: 0x${usbDevice.vendorId.toString(16)})`;
+        setConnectedUI(false, `Đang kết nối ${devName} (${reason})...`);
+        log(`🔌 Đang mở ${devName} qua WebUSB...`);
 
-        // Đóng phiên cũ nếu đang mở
         if (transport) {
           try { await transport.disconnect(); } catch (_) {}
         }
 
-        currentPort = port;
+        const baud = parseInt(baudSelect.value, 10) || 115200;
+        currentPort = new CP210xWebUSBPort(usbDevice);
+        await currentPort.open(baud);
+
         transport = new Transport(currentPort, true);
         esploader = new ESPLoader({
           transport,
-          baudrate: parseInt(baudSelect.value, 10) || 115200,
+          baudrate: baud,
           terminal
         });
 
         const chipName = await esploader.main();
-        setConnectedUI(true, `${chipName} (Sẵn sàng nạp .bin)`);
-        log(`✅ Tự động nhận diện thành công: ${chipName}`);
+        setConnectedUI(true, `${devName} → ${chipName}`);
+        log(`✅ Kết nối WebUSB thành công! Chip: ${chipName}`);
       } catch (err) {
         currentPort = null;
         transport = null;
         esploader = null;
         setConnectedUI(false, "Chưa kết nối thiết bị");
-        log(`⚠️ Không thể khởi tạo ESP trên cổng này: ${err.message}`);
+        log(`❌ Lỗi WebUSB: ${err.message}`);
       } finally {
         isConnecting = false;
       }
     }
 
-    // Tự động quét các cổng đã được cấp quyền trước đó
-    async function autoDetectGrantedPorts(reason = "khi mở trang") {
-      if (!serialAPI) {
-        setConnectedUI(false, "Trình duyệt không hỗ trợ Web Serial / WebUSB");
-        log("❌ Trình duyệt này không hỗ trợ Web Serial/WebUSB. Hãy dùng Chrome hoặc Edge mới nhất.");
+    async function autoDetectWebUSB(reason = "khi mở trang") {
+      if (!("usb" in navigator)) {
+        setConnectedUI(false, "Trình duyệt không hỗ trợ WebUSB");
+        log("❌ Trình duyệt này không hỗ trợ navigator.usb. Hãy dùng Chrome/Edge trên Android.");
         return;
       }
 
       try {
-        const ports = await serialAPI.getPorts();
-        if (ports && ports.length > 0) {
-          log(`🔎 Tìm thấy ${ports.length} cổng đã cấp quyền (${reason}). Đang tự kết nối...`);
-          await connectToPort(ports[0], reason);
+        const devices = await navigator.usb.getDevices();
+        if (devices && devices.length > 0) {
+          log(`🔎 Tìm thấy ${devices.length} thiết bị WebUSB đã cấp quyền (${reason}). Đang tự kết nối...`);
+          await connectWebUSBDevice(devices[0], reason);
         } else {
-          setConnectedUI(false, "Chưa có cổng nào được cấp quyền — bấm nút bên dưới");
-          log("ℹ️ Chưa có thiết bị nào được cấp quyền trước đó. Cắm mạch và bấm 'Cấp Quyền / Chọn Cổng USB'.");
+          setConnectedUI(false, "Chưa cấp quyền WebUSB — bấm nút bên dưới");
+          log("ℹ️ Chưa có thiết bị WebUSB nào được cấp quyền. Cắm mạch và bấm 'Chọn Thiết Bị WebUSB'.");
         }
       } catch (err) {
-        log("❌ Lỗi khi quét cổng tự động: " + err.message);
+        log("❌ Lỗi quét WebUSB: " + err.message);
       }
     }
 
-    // Bấm nút để cấp quyền / chọn cổng (chỉ cần khi cắm mạch mới lần đầu)
     btnPickPort.addEventListener("click", async () => {
-      if (!serialAPI) return;
+      if (!("usb" in navigator)) return;
       try {
-        // Không truyền filters để hiện rộng rãi các chip USB-UART như CP2102, CH340, ESP32 native USB
-        const port = await serialAPI.requestPort();
-        await connectToPort(port, "chọn thủ công");
+        const usbDevice = await navigator.usb.requestDevice({ filters: CP210X_FILTERS });
+        await connectWebUSBDevice(usbDevice, "chọn thủ công");
       } catch (err) {
-        log("⚠️ Đã hủy chọn cổng hoặc lỗi quyền: " + err.message);
+        log("⚠️ Đã hủy chọn thiết bị hoặc lỗi quyền: " + err.message);
       }
     });
 
-    // Lắng nghe sự kiện cắm USB vào -> tự động nhận cổng
-    if (serialAPI && typeof serialAPI.addEventListener === "function") {
-      serialAPI.addEventListener("connect", async (event) => {
-        log("⚡ Phát hiện thiết bị USB vừa cắm vào!");
-        const targetPort = event.port || (await serialAPI.getPorts())[0];
-        if (targetPort) {
-          await connectToPort(targetPort, "vừa cắm USB");
+    if ("usb" in navigator) {
+      navigator.usb.addEventListener("connect", async (event) => {
+        log("⚡ Phát hiện thiết bị WebUSB vừa cắm vào!");
+        if (event.device) {
+          await connectWebUSBDevice(event.device, "vừa cắm cáp");
         }
       });
 
-      serialAPI.addEventListener("disconnect", () => {
-        log("🔌 Thiết bị USB đã rút ra.");
-        currentPort = null;
-        transport = null;
-        esploader = null;
-        setConnectedUI(false, "Đã ngắt kết nối (cắm lại để tự nhận)");
+      navigator.usb.addEventListener("disconnect", async (event) => {
+        if (currentPort && event.device === currentPort.device) {
+          log("🔌 Thiết bị WebUSB đã rút ra.");
+          await currentPort.close();
+          currentPort = null;
+          transport = null;
+          esploader = null;
+          setConnectedUI(false, "Đã ngắt kết nối");
+        }
       });
     }
 
-    // Nạp file .bin
     btnFlash.addEventListener("click", async () => {
       if (!esploader) {
         log("❌ Chưa kết nối ESP32!");
@@ -276,7 +412,7 @@
       }
       const address = Number.parseInt(rawOffset, 16);
       if (Number.isNaN(address) || address < 0) {
-        log("❌ Địa chỉ nạp (Offset) không hợp lệ. Ví dụ: 0x0 hoặc 0x10000.");
+        log("❌ Địa chỉ nạp (Hex) không hợp lệ. Ví dụ: 0x0 hoặc 0x10000.");
         return;
       }
 
@@ -290,7 +426,7 @@
           binaryString += String.fromCharCode(bytes[i]);
         }
 
-        log(`🚀 Bắt đầu nạp "${file.name}" (${bytes.length} bytes) vào địa chỉ 0x${address.toString(16)}...`);
+        log(`🚀 Đang nạp "${file.name}" (${bytes.length} bytes) vào địa chỉ 0x${address.toString(16)}...`);
 
         await esploader.writeFlash({
           fileArray: [{ data: binaryString, address }],
@@ -299,15 +435,13 @@
           compress: true,
           reportProgress: (_idx, written, total) => {
             const pct = Math.floor((written / total) * 100);
-            if (pct % 25 === 0) {
-              log(`⏳ Tiến độ: ${pct}%`);
-            }
+            if (pct % 25 === 0) log(`⏳ Tiến độ: ${pct}%`);
           }
         });
 
-        log("✅ Nạp file .bin thành công! Đang reset ESP32...");
+        log("✅ Nạp file .bin thành công! Đang khởi động lại ESP32...");
         await esploader.hardReset();
-        log("🎉 Hoàn tất! Mạch ESP32 đã khởi động lại.");
+        log("🎉 Hoàn tất! Mạch ESP32 đã chạy code mới.");
       } catch (err) {
         log("❌ Lỗi khi nạp file .bin: " + err.message);
       } finally {
@@ -315,8 +449,7 @@
       }
     });
 
-    // Chạy tự động quét cổng ngay khi mở trang
-    autoDetectGrantedPorts("khi mở trang");
+    autoDetectWebUSB("khi mở trang");
   </script>
 </body>
 </html>
