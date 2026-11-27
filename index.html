@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ESP32 Auto-Detect Web Flasher (.bin)</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      background: #0b1120;
+      color: #f1f5f9;
+      margin: 0;
+      padding: 16px;
+    }
+    .wrap { max-width: 680px; margin: 0 auto; }
+    h1 { font-size: 1.25rem; margin: 0 0 14px; color: #38bdf8; }
+    .card {
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 12px;
+      padding: 16px;
+      margin-bottom: 14px;
+    }
+    .status-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .badge {
+      padding: 6px 10px;
+      border-radius: 999px;
+      font-size: 0.82rem;
+      font-weight: 600;
+      background: #334155;
+      color: #e2e8f0;
+    }
+    .badge.ok { background: #14532d; color: #86efac; }
+    .badge.wait { background: #713f12; color: #fde047; }
+    label { display: block; font-size: 0.88rem; color: #94a3b8; margin-bottom: 6px; }
+    input[type="file"], input[type="text"], select {
+      width: 100%;
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid #475569;
+      background: #0f172a;
+      color: #f8fafc;
+      margin-bottom: 12px;
+      font-size: 0.92rem;
+    }
+    .row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    button {
+      width: 100%;
+      padding: 12px;
+      border: none;
+      border-radius: 8px;
+      font-weight: 700;
+      font-size: 0.95rem;
+      cursor: pointer;
+    }
+    .btn-pick { background: #0284c7; color: #fff; }
+    .btn-flash { background: #16a34a; color: #fff; }
+    .btn-flash:disabled { background: #475569; color: #94a3b8; cursor: not-allowed; }
+    #log {
+      background: #020617;
+      color: #4ade80;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      height: 190px;
+      overflow-y: auto;
+      padding: 10px;
+      border-radius: 8px;
+      border: 1px solid #1e293b;
+      white-space: pre-wrap;
+      line-height: 1.45;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>⚡ Nạp File .BIN ESP32 (Tự Động Nhận Cổng)</h1>
+
+    <!-- TRẠNG THÁI & TỰ ĐỘNG NHẬN CỔNG -->
+    <div class="card">
+      <div class="status-row">
+        <div>
+          <div style="font-size: 0.9rem; color: #94a3b8;">Trạng thái thiết bị:</div>
+          <div id="portLabel" style="font-weight: 600; margin-top: 2px;">Đang kiểm tra cổng...</div>
+        </div>
+        <span id="statusBadge" class="badge wait">Chưa kết nối</span>
+      </div>
+      <div style="margin-top: 12px;">
+        <button id="btnPickPort" class="btn-pick">🔌 Cấp Quyền / Chọn Cổng USB</button>
+      </div>
+    </div>
+
+    <!-- CHỌN FILE .BIN & NẠP -->
+    <div class="card">
+      <label for="binInput">Chọn file firmware (.bin)</label>
+      <input id="binInput" type="file" accept=".bin,application/octet-stream" />
+
+      <div class="row-2">
+        <div>
+          <label for="offsetInput">Địa chỉ nạp (Hex)</label>
+          <input id="offsetInput" type="text" value="0x0" />
+        </div>
+        <div>
+          <label for="baudSelect">Tốc độ Baudrate</label>
+          <select id="baudSelect">
+            <option value="115200" selected>115200 (Ổn định / Android)</option>
+            <option value="460800">460800 (Nhanh)</option>
+            <option value="921600">921600 (Rất nhanh)</option>
+          </select>
+        </div>
+      </div>
+
+      <button id="btnFlash" class="btn-flash" disabled>🚀 Nạp File .BIN Ngay</button>
+    </div>
+
+    <!-- LOG -->
+    <div class="card">
+      <label>Nhật ký kết nối & nạp:</label>
+      <div id="log"></div>
+    </div>
+  </div>
+
+  <!-- WebUSB Polyfill giúp các thiết bị USB Serial như CP2102 tương thích tốt hơn trên Android WebUSB -->
+  <script src="https://unpkg.com/web-serial-polyfill@1.0.15/dist/polyfill.min.js"></script>
+
+  <script type="module">
+    import { ESPLoader, Transport } from "https://unpkg.com/esptool-js@0.4.3/bundle.js";
+
+    // Ưu tiên Web Serial native nếu có, nếu không có thì dùng WebUSB serial polyfill
+    const serialAPI = ("serial" in navigator)
+      ? navigator.serial
+      : (navigator.usb && window.serial ? window.serial : null);
+
+    let currentPort = null;
+    let transport = null;
+    let esploader = null;
+    let isConnecting = false;
+
+    const logEl = document.getElementById("log");
+    const portLabel = document.getElementById("portLabel");
+    const statusBadge = document.getElementById("statusBadge");
+    const btnPickPort = document.getElementById("btnPickPort");
+    const btnFlash = document.getElementById("btnFlash");
+    const binInput = document.getElementById("binInput");
+    const offsetInput = document.getElementById("offsetInput");
+    const baudSelect = document.getElementById("baudSelect");
+
+    function log(msg) {
+      const time = new Date().toLocaleTimeString("vi-VN", { hour12: false });
+      logEl.textContent += `[${time}] ${msg}\n`;
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+
+    function setConnectedUI(connected, text) {
+      statusBadge.textContent = connected ? "Đã nhận cổng" : "Chưa kết nối";
+      statusBadge.className = connected ? "badge ok" : "badge wait";
+      portLabel.textContent = text;
+      btnFlash.disabled = !connected;
+    }
+
+    const terminal = {
+      clean() { logEl.textContent = ""; },
+      writeLine(data) { log(data); },
+      write(data) { logEl.textContent += data; }
+    };
+
+    // Hàm kết nối và nhận diện chip ESP32 từ một cổng đã có quyền
+    async function connectToPort(port, reason = "tự động") {
+      if (!port || isConnecting) return;
+      isConnecting = true;
+      try {
+        setConnectedUI(false, `Đang nhận diện thiết bị (${reason})...`);
+        log(`🔌 Đang kết nối cổng (${reason})...`);
+
+        // Đóng phiên cũ nếu đang mở
+        if (transport) {
+          try { await transport.disconnect(); } catch (_) {}
+        }
+
+        currentPort = port;
+        transport = new Transport(currentPort, true);
+        esploader = new ESPLoader({
+          transport,
+          baudrate: parseInt(baudSelect.value, 10) || 115200,
+          terminal
+        });
+
+        const chipName = await esploader.main();
+        setConnectedUI(true, `${chipName} (Sẵn sàng nạp .bin)`);
+        log(`✅ Tự động nhận diện thành công: ${chipName}`);
+      } catch (err) {
+        currentPort = null;
+        transport = null;
+        esploader = null;
+        setConnectedUI(false, "Chưa kết nối thiết bị");
+        log(`⚠️ Không thể khởi tạo ESP trên cổng này: ${err.message}`);
+      } finally {
+        isConnecting = false;
+      }
+    }
+
+    // Tự động quét các cổng đã được cấp quyền trước đó
+    async function autoDetectGrantedPorts(reason = "khi mở trang") {
+      if (!serialAPI) {
+        setConnectedUI(false, "Trình duyệt không hỗ trợ Web Serial / WebUSB");
+        log("❌ Trình duyệt này không hỗ trợ Web Serial/WebUSB. Hãy dùng Chrome hoặc Edge mới nhất.");
+        return;
+      }
+
+      try {
+        const ports = await serialAPI.getPorts();
+        if (ports && ports.length > 0) {
+          log(`🔎 Tìm thấy ${ports.length} cổng đã cấp quyền (${reason}). Đang tự kết nối...`);
+          await connectToPort(ports[0], reason);
+        } else {
+          setConnectedUI(false, "Chưa có cổng nào được cấp quyền — bấm nút bên dưới");
+          log("ℹ️ Chưa có thiết bị nào được cấp quyền trước đó. Cắm mạch và bấm 'Cấp Quyền / Chọn Cổng USB'.");
+        }
+      } catch (err) {
+        log("❌ Lỗi khi quét cổng tự động: " + err.message);
+      }
+    }
+
+    // Bấm nút để cấp quyền / chọn cổng (chỉ cần khi cắm mạch mới lần đầu)
+    btnPickPort.addEventListener("click", async () => {
+      if (!serialAPI) return;
+      try {
+        // Không truyền filters để hiện rộng rãi các chip USB-UART như CP2102, CH340, ESP32 native USB
+        const port = await serialAPI.requestPort();
+        await connectToPort(port, "chọn thủ công");
+      } catch (err) {
+        log("⚠️ Đã hủy chọn cổng hoặc lỗi quyền: " + err.message);
+      }
+    });
+
+    // Lắng nghe sự kiện cắm USB vào -> tự động nhận cổng
+    if (serialAPI && typeof serialAPI.addEventListener === "function") {
+      serialAPI.addEventListener("connect", async (event) => {
+        log("⚡ Phát hiện thiết bị USB vừa cắm vào!");
+        const targetPort = event.port || (await serialAPI.getPorts())[0];
+        if (targetPort) {
+          await connectToPort(targetPort, "vừa cắm USB");
+        }
+      });
+
+      serialAPI.addEventListener("disconnect", () => {
+        log("🔌 Thiết bị USB đã rút ra.");
+        currentPort = null;
+        transport = null;
+        esploader = null;
+        setConnectedUI(false, "Đã ngắt kết nối (cắm lại để tự nhận)");
+      });
+    }
+
+    // Nạp file .bin
+    btnFlash.addEventListener("click", async () => {
+      if (!esploader) {
+        log("❌ Chưa kết nối ESP32!");
+        return;
+      }
+      const file = binInput.files[0];
+      if (!file) {
+        log("⚠️ Bạn chưa chọn file .bin!");
+        return;
+      }
+
+      let rawOffset = offsetInput.value.trim();
+      if (!rawOffset.startsWith("0x") && !rawOffset.startsWith("0X")) {
+        rawOffset = "0x" + rawOffset;
+      }
+      const address = Number.parseInt(rawOffset, 16);
+      if (Number.isNaN(address) || address < 0) {
+        log("❌ Địa chỉ nạp (Offset) không hợp lệ. Ví dụ: 0x0 hoặc 0x10000.");
+        return;
+      }
+
+      try {
+        btnFlash.disabled = true;
+        const buffer = await file.arrayBuffer();
+        const bytes = new Uint8Array(buffer);
+
+        let binaryString = "";
+        for (let i = 0; i < bytes.length; i++) {
+          binaryString += String.fromCharCode(bytes[i]);
+        }
+
+        log(`🚀 Bắt đầu nạp "${file.name}" (${bytes.length} bytes) vào địa chỉ 0x${address.toString(16)}...`);
+
+        await esploader.writeFlash({
+          fileArray: [{ data: binaryString, address }],
+          flashSize: "keep",
+          eraseAll: false,
+          compress: true,
+          reportProgress: (_idx, written, total) => {
+            const pct = Math.floor((written / total) * 100);
+            if (pct % 25 === 0) {
+              log(`⏳ Tiến độ: ${pct}%`);
+            }
+          }
+        });
+
+        log("✅ Nạp file .bin thành công! Đang reset ESP32...");
+        await esploader.hardReset();
+        log("🎉 Hoàn tất! Mạch ESP32 đã khởi động lại.");
+      } catch (err) {
+        log("❌ Lỗi khi nạp file .bin: " + err.message);
+      } finally {
+        btnFlash.disabled = !esploader;
+      }
+    });
+
+    // Chạy tự động quét cổng ngay khi mở trang
+    autoDetectGrantedPorts("khi mở trang");
+  </script>
+</body>
+</html>
