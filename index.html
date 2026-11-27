@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+ <!DOCTYPE html>
 <html lang="vi">
 <head>
   <meta charset="UTF-8" />
@@ -126,11 +126,10 @@
   <script type="module">
     import { ESPLoader, Transport } from "https://unpkg.com/esptool-js@0.4.3/bundle.js";
 
-    // Bộ điều khiển CP210x qua WebUSB (Silicon Labs CP2102 thường có vendorId = 0x10c4 = 4292)
     const CP210X_FILTERS = [
       { vendorId: 0x10c4 }, // Silicon Labs CP210x
-      { vendorId: 0x1a86 }, // QinHeng CH340/CH341 dự phòng
-      { vendorId: 0x303a }, // Espressif USB JTAG/Serial dự phòng
+      { vendorId: 0x1a86 }, // QinHeng CH340/CH341
+      { vendorId: 0x303a }, // Espressif USB JTAG/Serial
       {}
     ];
 
@@ -144,7 +143,16 @@
         this.writable = null;
         this._reading = false;
         this._readLoopPromise = null;
-        this._writerController = null;
+        this._dtr = false;
+        this._rts = false;
+      }
+
+      // Hàm bắt buộc để esptool-js / Transport kiểm tra VID/PID thiết bị
+      getInfo() {
+        return {
+          usbVendorId: this.device?.vendorId ?? 0,
+          usbProductId: this.device?.productId ?? 0
+        };
       }
 
       async open(baudRate = 115200) {
@@ -162,16 +170,17 @@
         }
 
         const alt = iface.alternate;
+        this.inEndpoint = null;
+        this.outEndpoint = null;
         for (const ep of alt.endpoints) {
-          if (ep.direction === "in" && !this.inEndpoint) this.inEndpoint = ep.endpointNumber;
-          if (ep.direction === "out" && !this.outEndpoint) this.outEndpoint = ep.endpointNumber;
+          if (ep.direction === "in" && this.inEndpoint === null) this.inEndpoint = ep.endpointNumber;
+          if (ep.direction === "out" && this.outEndpoint === null) this.outEndpoint = ep.endpointNumber;
         }
         if (this.inEndpoint === null || this.outEndpoint === null) {
           throw new Error("Không tìm thấy endpoint IN/OUT trên thiết bị WebUSB.");
         }
 
-        // Khởi tạo giao thức CP210x qua USB control transfer
-        // IFC_ENABLE (0x00): wValue = 1 bật UART
+        // CP210x IFC_ENABLE (0x00): bật UART
         await this.device.controlTransferOut({
           requestType: "vendor",
           recipient: "interface",
@@ -182,7 +191,7 @@
 
         await this.setBaudRate(baudRate);
 
-        // Bật flow control cơ bản (SET_FLOW 0x13)
+        // CP210x SET_FLOW (0x13)
         const flowBuf = new Uint8Array([0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
         await this.device.controlTransferOut({
           requestType: "vendor",
@@ -196,7 +205,6 @@
       }
 
       async setBaudRate(baudRate) {
-        // SET_BAUDRATE (0x1E): gửi giá trị baudRate dạng uint32 little-endian
         const buf = new ArrayBuffer(4);
         new DataView(buf).setUint32(0, baudRate, true);
         await this.device.controlTransferOut({
@@ -208,15 +216,18 @@
         }, buf);
       }
 
-      async setSignals({ dataTerminalReady, requestToSend }) {
-        // SET_MHS (0x07): wValue = (dtr ? 1 : 0) | ((rts ? 1 : 0) << 1) | (mask << 8)
+      async setSignals({ dataTerminalReady, requestToSend } = {}) {
+        if (dataTerminalReady !== undefined) this._dtr = Boolean(dataTerminalReady);
+        if (requestToSend !== undefined) this._rts = Boolean(requestToSend);
+
         let value = 0;
         if (dataTerminalReady !== undefined) {
-          value |= (1 << 8) | (dataTerminalReady ? 1 : 0);
+          value |= (1 << 8) | (this._dtr ? 1 : 0);
         }
         if (requestToSend !== undefined) {
-          value |= (2 << 8) | (requestToSend ? 2 : 0);
+          value |= (2 << 8) | (this._rts ? 2 : 0);
         }
+
         await this.device.controlTransferOut({
           requestType: "vendor",
           recipient: "interface",
@@ -224,6 +235,18 @@
           value,
           index: this.interfaceNumber
         });
+      }
+
+      async getSignals() {
+        return {
+          dataTerminalReady: this._dtr,
+          requestToSend: this._rts,
+          break: false,
+          clearToSend: true,
+          dataCarrierDetect: false,
+          dataSetReady: true,
+          ringIndicator: false
+        };
       }
 
       _setupStreams() {
@@ -338,7 +361,7 @@
         transport = null;
         esploader = null;
         setConnectedUI(false, "Chưa kết nối thiết bị");
-        log(`❌ Lỗi WebUSB: ${err.message}`);
+        log(`❌ Lỗi WebUSB: ${err?.message || String(err)}`);
       } finally {
         isConnecting = false;
       }
@@ -361,7 +384,7 @@
           log("ℹ️ Chưa có thiết bị WebUSB nào được cấp quyền. Cắm mạch và bấm 'Chọn Thiết Bị WebUSB'.");
         }
       } catch (err) {
-        log("❌ Lỗi quét WebUSB: " + err.message);
+        log("❌ Lỗi quét WebUSB: " + (err?.message || String(err)));
       }
     }
 
@@ -371,7 +394,7 @@
         const usbDevice = await navigator.usb.requestDevice({ filters: CP210X_FILTERS });
         await connectWebUSBDevice(usbDevice, "chọn thủ công");
       } catch (err) {
-        log("⚠️ Đã hủy chọn thiết bị hoặc lỗi quyền: " + err.message);
+        log("⚠️ Đã hủy chọn thiết bị hoặc lỗi quyền: " + (err?.message || String(err)));
       }
     });
 
@@ -443,7 +466,7 @@
         await esploader.hardReset();
         log("🎉 Hoàn tất! Mạch ESP32 đã chạy code mới.");
       } catch (err) {
-        log("❌ Lỗi khi nạp file .bin: " + err.message);
+        log("❌ Lỗi khi nạp file .bin: " + (err?.message || String(err)));
       } finally {
         btnFlash.disabled = !esploader;
       }
